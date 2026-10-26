@@ -20,7 +20,8 @@
   </div>
   <div class="fields">
     <div class="field"><label for="institution">Bank</label><input type="text" id="institution" name="institution" value="{{ a.institution }}"></div>
-    <div class="field"><label for="account_number">Account number</label><input type="text" id="account_number" name="account_number" value="{{ a.account_number }}"></div>
+    <div class="field"><label for="account_number">Account number</label><input type="text" id="account_number" name="account_number" value="{{ a.account_number }}">
+      <div class="hint">Optional. Type anything that helps you know the account, such as the last 4 digits. The app shows it beside the account name, also on the gaming report. When a bank file gives an account number that does not end with this text, the import shows a warning.</div></div>
   </div>
   <div class="fields">
     <div class="field"><label for="opening_date">Opening balance date</label><input type="date" id="opening_date" name="opening_date" value="{{ a.opening_date }}" required></div>
