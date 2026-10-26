@@ -1,0 +1,32 @@
+<div class="entry-row{% if row.error.is_some() %} has-error{% endif %}">
+  <input type="date" name="date" class="e-date" value="{{ row.date }}" aria-label="Date">
+  <input type="text" name="payee" class="e-payee" value="{{ row.payee }}" placeholder="Paid to or received from" aria-label="Paid to or received from">
+  <input type="text" name="purpose" class="e-purpose" value="{{ row.purpose }}" placeholder="Purpose" aria-label="Purpose">
+  <input type="text" name="reference" class="e-ref" value="{{ row.reference }}" placeholder="Cheque no." aria-label="Cheque or reference number">
+  <select name="line_item_id" class="e-line" aria-label="Line item">
+    <option value="">— line item later —</option>
+    {% for kind in ["income", "expense", "transfer"] %}
+    <optgroup label="{% if *kind == "income" %}Income{% else if *kind == "expense" %}Expenses{% else %}Transfers{% endif %}">
+      {% for li in line_items %}{% if li.fund == fund && li.kind == *kind %}<option value="{{ li.id }}" data-fundraiser="{{ self.line_fundraiser(li.id) }}" {% if row.is_line(li.id) %}selected{% endif %}>{{ li.name }}</option>{% endif %}{% endfor %}
+    </optgroup>
+    {% endfor %}
+  </select>
+  <span class="e-extra">
+    {% if !fundraisers.is_empty() %}
+    <select name="fundraiser_id" class="e-fundraiser" aria-label="Fundraiser">
+      <option value="">No fundraiser</option>
+      {% for f in fundraisers %}<option value="{{ f.id }}" {% if row.is_fundraiser(f.id) %}selected{% endif %}>{{ f.name }}</option>{% endfor %}
+    </select>
+    {% endif %}
+    {% if !events.is_empty() %}
+    <select name="gaming_event_id" class="e-event" aria-label="Licensed gaming event">
+      <option value="">No gaming event</option>
+      {% for e in events %}<option value="{{ e.id }}" {% if row.is_event(e.id) %}selected{% endif %}>{{ e.label() }}</option>{% endfor %}
+    </select>
+    {% endif %}
+  </span>
+  <input type="text" name="money_out" class="amount e-out" value="{{ row.money_out }}" placeholder="Out" aria-label="Money out" inputmode="decimal">
+  <input type="text" name="money_in" class="amount e-in" value="{{ row.money_in }}" placeholder="In" aria-label="Money in" inputmode="decimal">
+  <button type="button" class="danger small e-remove" title="Remove this row" aria-label="Remove this row">×</button>
+  {% if let Some(err) = row.error %}<div class="e-error">{{ err }}</div>{% endif %}
+</div>

@@ -61,7 +61,7 @@
   var LINE = 'select[name="line_item_id"]';
 
   function show(line) {
-    var scope = line.closest('.split-row') || line.form;
+    var scope = line.closest('.split-row, .entry-row') || line.form;
     var fundraiser = scope && scope.querySelector('select[name="fundraiser_id"]');
     var none = fundraiser && fundraiser.querySelector('option[value=""]');
     if (!none) return;

@@ -3,86 +3,155 @@
 <div class="page-head">
   <div>
     <p class="muted small" style="margin:0"><a href="/transactions">Transactions</a> ›</p>
-    <h1>Add a transaction</h1>
-    <p class="sub">Use this for a cheque or e-transfer before it shows at the bank. When you import the bank file, the app matches it by amount and date.</p>
+    <h1>Add transactions</h1>
+    <p class="sub">Enter cheques, e-transfers, cash, and deposits before they show at the bank. When you import the bank file, the app matches each one by amount and date.</p>
   </div>
 </div>
 
 {% if accounts.is_empty() %}
 <div class="panel"><p>Add a bank account first. <a href="/accounts">Accounts</a></p></div>
 {% else %}
-<form class="panel" method="post" action="/transactions" style="max-width: 760px;">
-  <div class="fields">
-    <div class="field"><label for="account_id">Account</label>
-      <select id="account_id" name="account_id" onchange="filterLines()">
-        {% for a in accounts %}<option value="{{ a.id }}" data-fund="{{ a.kind }}">{{ a.name }}{% if a.is_gaming() %} (gaming){% endif %}</option>{% endfor %}
-      </select>
-    </div>
-    <div class="field"><label for="date">Date</label><input type="date" id="date" name="date" value="{{ today }}" required></div>
-  </div>
-  <div class="fields">
-    <div class="field"><label>Direction</label>
-      <label class="check"><input type="radio" name="direction" value="out" checked> Money out</label>
-      <label class="check"><input type="radio" name="direction" value="in"> Money in</label>
-    </div>
-    <div class="field"><label for="amount">Amount</label><input type="text" class="amount" id="amount" name="amount" placeholder="0.00" required></div>
-  </div>
-  <div class="field"><label for="payee">Paid to / received from</label><input type="text" id="payee" name="payee" required></div>
-  <div class="field"><label for="purpose">Purpose</label><input type="text" id="purpose" name="purpose" placeholder="e.g. Grade 4 field trip bus"></div>
-  <div class="fields">
-    <div class="field"><label for="reference">Cheque or reference number</label><input type="text" id="reference" name="reference"></div>
-    <div class="field"><label for="line_item_id">Line item</label>
-      <select id="line_item_id" name="line_item_id">
-        <option value="">— choose later —</option>
-        {% for li in line_items %}<option value="{{ li.id }}" data-fund="{{ li.fund }}" data-fundraiser="{{ self.line_fundraiser(li.id) }}">{{ li.label() }}</option>{% endfor %}
-      </select>
-    </div>
-  </div>
-  {% if !fundraisers.is_empty() %}
-  <div class="field" id="fundraiser-field"><label for="fundraiser_id">Fundraiser</label>
-    <select id="fundraiser_id" name="fundraiser_id">
-      <option value="">No fundraiser</option>
-      {% for f in fundraisers %}<option value="{{ f.id }}">{{ f.name }}</option>{% endfor %}
+<form class="panel" method="post" action="/transactions" id="entries-form">
+  <div class="field" style="max-width: 380px;"><label for="account_id">Account</label>
+    <select id="account_id" name="account_id">
+      {% for a in accounts %}<option value="{{ a.id }}" data-fund="{{ a.kind }}" {% if self.is_account(a.id) %}selected{% endif %}>{{ a.name }}{% if a.is_gaming() %} (gaming){% endif %}</option>{% endfor %}
     </select>
-    <div class="hint">For money in or out of a fundraiser, such as Purdy's orders or the hot lunch bill. Choose a line item too.</div>
   </div>
-  {% endif %}
-  {% if !events.is_empty() %}
-  <div class="field" id="event-field"><label for="gaming_event_id">Licensed gaming event</label>
-    <select id="gaming_event_id" name="gaming_event_id">
-      <option value="">— not a licensed gaming event —</option>
-      {% for e in events %}<option value="{{ e.id }}">{{ e.label() }}</option>{% endfor %}
-    </select>
-    <div class="hint">For a prize, an event expense, or event revenue in the gaming account.</div>
+
+  <div class="entries{% if self.with_extra() %} with-extra{% endif %}" id="entries" data-fund="{{ fund }}" data-extra-general="{{ !fundraisers.is_empty() }}" data-extra-gaming="{{ !events.is_empty() }}">
+    <div class="entry-row entry-head" aria-hidden="true">
+      <span class="e-date">Date</span>
+      <span class="e-payee">Paid to or received from</span>
+      <span class="e-purpose">Purpose</span>
+      <span class="e-ref">Cheque no.</span>
+      <span class="e-line">Line item</span>
+      <span class="e-extra"><span class="e-fundraiser">Fundraiser</span><span class="e-event">Gaming event</span></span>
+      <span class="e-out">Money out</span>
+      <span class="e-in">Money in</span>
+      <span class="e-remove"></span>
+    </div>
+    {% for row in rows %}{% include "partials/entry_row.html" %}{% endfor %}
   </div>
-  {% endif %}
-  <div class="field"><label for="notes">Notes</label><textarea id="notes" name="notes"></textarea></div>
-  <div class="field"><label class="check"><input type="checkbox" name="cleared"> Already on a bank statement</label>
-    <div class="hint">Leave this off so the next import can match it. Turn it on only for an item that will never appear in a bank file.</div></div>
-  <button>Add transaction</button>
+  <template id="entry-template">{% for row in blank %}{% include "partials/entry_row.html" %}{% endfor %}</template>
+  {% for f in ["general", "gaming"] %}
+  <template id="lines-{{ f }}">
+    <option value="">— line item later —</option>
+    {% for kind in ["income", "expense", "transfer"] %}
+    <optgroup label="{% if *kind == "income" %}Income{% else if *kind == "expense" %}Expenses{% else %}Transfers{% endif %}">
+      {% for li in line_items %}{% if li.fund == *f && li.kind == *kind %}<option value="{{ li.id }}" data-fundraiser="{{ self.line_fundraiser(li.id) }}">{{ li.name }}</option>{% endif %}{% endfor %}
+    </optgroup>
+    {% endfor %}
+  </template>
+  {% endfor %}
+
+  <p class="small" id="entry-totals" aria-live="polite"></p>
+  <p class="hint small muted">One row for each cheque, deposit, or e-transfer. A new row appears when you fill the last one, and blank rows are skipped. To split one amount across line items, open the transaction after you add it.</p>
+  <div class="field"><label class="check"><input type="checkbox" name="cleared" {% if cleared %}checked{% endif %}> Already on a bank statement</label>
+    <div class="hint">Leave this off so the next import can match each one. Turn it on only for items that will never appear in a bank file.</div></div>
+  <button id="entries-save">Add transactions</button>
 </form>
 <script>
-  function filterLines() {
-    var acct = document.getElementById('account_id');
-    var fund = acct.options[acct.selectedIndex].dataset.fund;
-    var sel = document.getElementById('line_item_id');
-    Array.prototype.forEach.call(sel.options, function (o) {
-      if (!o.dataset.fund) return;
-      o.hidden = o.dataset.fund !== fund;
-      if (o.hidden && o.selected) sel.value = '';
+  (function () {
+    var form = document.getElementById('entries-form');
+    var box = document.getElementById('entries');
+    var account = document.getElementById('account_id');
+    var totals = document.getElementById('entry-totals');
+
+    function rows() {
+      return box.querySelectorAll('.entry-row:not(.entry-head)');
+    }
+
+    function isBlank(row) {
+      var texts = row.querySelectorAll('input[type=text]');
+      return Array.prototype.every.call(texts, function (i) { return !i.value.trim(); })
+        && !row.querySelector('[name=line_item_id]').value;
+    }
+
+    // Puts the line items of the account's fund in a row, and keeps the choice if it is still there.
+    function fillLines(row) {
+      var select = row.querySelector('[name=line_item_id]');
+      var value = select.value;
+      select.replaceChildren(document.getElementById('lines-' + box.dataset.fund).content.cloneNode(true));
+      select.value = value;
+      if (select.selectedIndex < 0) select.value = '';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    function setFund() {
+      var fund = account.options[account.selectedIndex].dataset.fund;
+      if (fund === box.dataset.fund) return;
+      box.dataset.fund = fund;
+      box.classList.toggle('with-extra', box.dataset[fund === 'gaming' ? 'extraGaming' : 'extraGeneral'] === 'true');
+      Array.prototype.forEach.call(rows(), fillLines);
+    }
+
+    // A new row starts with the date of the row above it.
+    function addRow() {
+      var all = rows();
+      var last = all[all.length - 1];
+      var row = document.getElementById('entry-template').content.firstElementChild.cloneNode(true);
+      if (last) row.querySelector('[name=date]').value = last.querySelector('[name=date]').value;
+      box.appendChild(row);
+      fillLines(row);
+      return row;
+    }
+
+    function cents(value) {
+      var n = Number(value.replace(/[$,\s]/g, ''));
+      return isFinite(n) ? Math.round(Math.abs(n) * 100) : 0;
+    }
+
+    function money(c) {
+      return '$' + (c / 100).toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    function update() {
+      var all = rows();
+      if (!isBlank(all[all.length - 1])) addRow();
+      var count = 0, out = 0, received = 0;
+      Array.prototype.forEach.call(rows(), function (row) {
+        if (isBlank(row)) return;
+        count += 1;
+        out += cents(row.querySelector('[name=money_out]').value);
+        received += cents(row.querySelector('[name=money_in]').value);
+      });
+      totals.textContent = count === 0 ? '' :
+        count + (count === 1 ? ' transaction: ' : ' transactions: ') + money(out) + ' out, ' + money(received) + ' in.';
+    }
+
+    account.addEventListener('change', setFund);
+    box.addEventListener('input', update);
+    box.addEventListener('change', update);
+
+    box.addEventListener('click', function (e) {
+      var button = e.target.closest('.e-remove');
+      if (!button) return;
+      var row = button.closest('.entry-row');
+      if (rows().length > 1) {
+        row.remove();
+      } else {
+        Array.prototype.forEach.call(row.querySelectorAll('input[type=text], select'), function (i) { i.value = ''; });
+      }
+      update();
     });
-    var ev = document.getElementById('event-field');
-    if (ev) {
-      ev.hidden = fund !== 'gaming';
-      if (ev.hidden) ev.querySelector('select').value = '';
-    }
-    var fr = document.getElementById('fundraiser-field');
-    if (fr) {
-      fr.hidden = fund === 'gaming';
-      if (fr.hidden) fr.querySelector('select').value = '';
-    }
-  }
-  filterLines();
+
+    // Enter goes to the next row. It does not send the form.
+    box.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' || e.target.tagName !== 'INPUT') return;
+      e.preventDefault();
+      var row = e.target.closest('.entry-row');
+      var next = row.nextElementSibling || addRow();
+      next.querySelector('[name=date]').focus();
+    });
+
+    // One click sends the rows once. The button works again after "Back".
+    var save = document.getElementById('entries-save');
+    form.addEventListener('submit', function () { save.disabled = true; });
+    window.addEventListener('pageshow', function () { save.disabled = false; });
+
+    setFund();
+    update();
+  })();
 </script>
 {% endif %}
 {% endblock %}

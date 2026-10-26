@@ -15,7 +15,7 @@ use super::{
 };
 use crate::db;
 use crate::fiscal;
-use crate::ledger::{self, Filter, Part, TxRow};
+use crate::ledger::{self, Choices, Filter, ManualEntry, Part, TxRow};
 use crate::models::{Account, Allocation, Attachment, FiscalYear, Fundraiser, GamingEvent, LineItem, Transaction};
 use crate::money::{self, Money};
 
@@ -500,20 +500,108 @@ pub async fn set_allocations(
     }
 }
 
+/// One row of the form for entries by hand, as the person typed it.
+#[derive(Debug, Clone, Default)]
+struct EntryRow {
+    date: String,
+    payee: String,
+    purpose: String,
+    reference: String,
+    line_item_id: Option<i64>,
+    fundraiser_id: Option<i64>,
+    gaming_event_id: Option<i64>,
+    money_out: String,
+    money_in: String,
+    error: Option<String>,
+}
+
+impl EntryRow {
+    fn dated(date: String) -> EntryRow {
+        EntryRow { date, ..Default::default() }
+    }
+
+    fn is_line(&self, id: &i64) -> bool {
+        self.line_item_id == Some(*id)
+    }
+
+    fn is_fundraiser(&self, id: &i64) -> bool {
+        self.fundraiser_id == Some(*id)
+    }
+
+    fn is_event(&self, id: &i64) -> bool {
+        self.gaming_event_id == Some(*id)
+    }
+
+    /// A row with nothing but a date is skipped.
+    fn is_blank(&self) -> bool {
+        [&self.payee, &self.purpose, &self.reference, &self.money_out, &self.money_in]
+            .iter()
+            .all(|s| s.trim().is_empty())
+            && self.line_item_id.is_none()
+            && self.fundraiser_id.is_none()
+            && self.gaming_event_id.is_none()
+    }
+
+    /// The entry this row makes. The amount goes under money out or money in.
+    fn entry(&self) -> Result<ManualEntry, String> {
+        let date = NaiveDate::parse_from_str(self.date.trim(), "%Y-%m-%d").map_err(|_| "Enter a valid date.")?;
+        let amount_cents = match (row_amount(&self.money_out)?, row_amount(&self.money_in)?) {
+            (Some(_), Some(_)) => return Err("Enter the amount under money out or money in, not both.".into()),
+            (Some(out), None) => -out,
+            (None, Some(received)) => received,
+            (None, None) => return Err("Enter the amount under money out or money in.".into()),
+        };
+        Ok(ManualEntry {
+            date,
+            payee: self.payee.clone(),
+            purpose: self.purpose.clone(),
+            reference: self.reference.clone(),
+            amount_cents,
+            line_item_id: self.line_item_id,
+            fundraiser_id: self.fundraiser_id,
+            gaming_event_id: self.gaming_event_id,
+        })
+    }
+}
+
+/// An amount without its sign, or None for a blank field.
+fn row_amount(raw: &str) -> Result<Option<i64>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    money::parse(raw).map(|a| Some(a.abs())).ok_or_else(|| format!("\"{raw}\" is not an amount."))
+}
+
 #[derive(Template)]
 #[template(path = "transaction_new.html")]
 struct NewPage {
     layout: Layout,
     accounts: Vec<Account>,
+    account_id: i64,
+    /// The fund of the chosen account: its line items show in each row.
+    fund: String,
     line_items: Vec<LineItem>,
     events: Vec<GamingEvent>,
     fundraisers: Vec<Fundraiser>,
-    today: NaiveDate,
+    rows: Vec<EntryRow>,
+    /// The row that the page copies when it needs another one.
+    blank: Vec<EntryRow>,
+    cleared: bool,
 }
 
 impl NewPage {
     fn line_fundraiser(&self, id: &i64) -> String {
         line_fundraiser(&self.line_items, &self.fundraisers, *id)
+    }
+
+    fn is_account(&self, id: &i64) -> bool {
+        self.account_id == *id
+    }
+
+    /// True when the rows have a fundraiser or gaming event column for this fund.
+    fn with_extra(&self) -> bool {
+        if self.fund == "gaming" { !self.events.is_empty() } else { !self.fundraisers.is_empty() }
     }
 }
 
@@ -523,81 +611,147 @@ fn line_fundraiser(line_items: &[LineItem], fundraisers: &[Fundraiser], id: i64)
     fundraisers.iter().find(|f| Some(f.id) == fid).map(|f| f.name.clone()).unwrap_or_default()
 }
 
-pub async fn new_form(state: Ctx, user: UserExt, Query(flash): Query<Flash>) -> AppResult<Response> {
-    require_edit(&user)?;
+/// The page with `rows`, for account `account_id` (or the first open account).
+/// It always ends with a blank row.
+async fn new_page(
+    state: &Ctx,
+    user: &UserExt,
+    account_id: Option<i64>,
+    mut rows: Vec<EntryRow>,
+    cleared: bool,
+    flash: Flash,
+) -> AppResult<Response> {
     let pool = &state.pool;
+    let accounts: Vec<Account> = db::accounts(pool).await?.into_iter().filter(|a| a.active).collect();
+    let account = accounts.iter().find(|a| Some(a.id) == account_id).or(accounts.first());
+    let today = chrono::Local::now().date_naive().to_string();
+    let last_date = rows.last().map(|r| r.date.clone()).unwrap_or(today);
+    if rows.last().is_none_or(|r| !r.is_blank()) {
+        rows.push(EntryRow::dated(last_date.clone()));
+    }
     render(NewPage {
-        layout: Layout::new(&state, &user, "transactions", "Add transaction", &flash).await?,
-        accounts: db::accounts(pool).await?.into_iter().filter(|a| a.active).collect(),
+        layout: Layout::new(state, user, "transactions", "Add transactions", &flash).await?,
+        account_id: account.map(|a| a.id).unwrap_or_default(),
+        fund: account.map(|a| a.kind.clone()).unwrap_or_default(),
         line_items: db::line_items(pool).await?.into_iter().filter(|li| li.active).collect(),
         events: db::gaming_events(pool).await?,
         fundraisers: db::fundraisers(pool).await?.into_iter().filter(|f| f.active).collect(),
-        today: chrono::Local::now().date_naive(),
+        rows,
+        blank: vec![EntryRow::dated(last_date)],
+        cleared,
+        accounts,
     })
 }
 
 #[derive(Deserialize)]
-pub struct NewForm {
-    account_id: i64,
-    date: String,
-    direction: String,
-    amount: String,
-    payee: String,
-    purpose: String,
-    reference: String,
-    line_item_id: Option<String>,
-    gaming_event_id: Option<String>,
-    fundraiser_id: Option<String>,
-    notes: String,
-    cleared: Option<String>,
+pub struct NewQuery {
+    account: Option<String>,
+    #[serde(flatten)]
+    flash: Flash,
 }
 
+pub async fn new_form(state: Ctx, user: UserExt, Query(q): Query<NewQuery>) -> AppResult<Response> {
+    require_edit(&user)?;
+    let today = chrono::Local::now().date_naive().to_string();
+    let rows = vec![EntryRow::dated(today); 3];
+    new_page(&state, &user, opt_id(&q.account), rows, false, q.flash).await
+}
+
+/// The form for entries by hand: one value of each field for each row.
+#[derive(Deserialize)]
+pub struct NewForm {
+    account_id: i64,
+    cleared: Option<String>,
+    #[serde(default)]
+    date: Vec<String>,
+    #[serde(default)]
+    payee: Vec<String>,
+    #[serde(default)]
+    purpose: Vec<String>,
+    #[serde(default)]
+    reference: Vec<String>,
+    #[serde(default)]
+    line_item_id: Vec<String>,
+    /// Absent when the PAC has no fundraisers.
+    #[serde(default)]
+    fundraiser_id: Vec<String>,
+    /// Absent when the PAC has no licensed gaming events.
+    #[serde(default)]
+    gaming_event_id: Vec<String>,
+    #[serde(default)]
+    money_out: Vec<String>,
+    #[serde(default)]
+    money_in: Vec<String>,
+}
+
+impl NewForm {
+    /// The rows that are not blank. A gaming account's rows have no
+    /// fundraiser, and a general account's rows have no gaming event: the
+    /// page hides that column, but its choice can stay.
+    fn rows(&self, account: &Account) -> Vec<EntryRow> {
+        let text = |v: &[String], i: usize| v.get(i).cloned().unwrap_or_default();
+        let id = |v: &[String], i: usize| v.get(i).and_then(|s| s.trim().parse().ok());
+        (0..self.date.len())
+            .map(|i| EntryRow {
+                date: text(&self.date, i),
+                payee: text(&self.payee, i),
+                purpose: text(&self.purpose, i),
+                reference: text(&self.reference, i),
+                line_item_id: id(&self.line_item_id, i),
+                fundraiser_id: id(&self.fundraiser_id, i).filter(|_| !account.is_gaming()),
+                gaming_event_id: id(&self.gaming_event_id, i).filter(|_| account.is_gaming()),
+                money_out: text(&self.money_out, i),
+                money_in: text(&self.money_in, i),
+                error: None,
+            })
+            .filter(|r| !r.is_blank())
+            .collect()
+    }
+}
+
+/// Adds every row of the form to one account, or none of them. When a row has
+/// a problem, the page comes back with the rows as typed and the problem
+/// under each row.
 pub async fn create(state: Ctx, user: UserExt, Form(f): Form<NewForm>) -> AppResult<Response> {
     require_edit(&user)?;
     let pool = &state.pool;
-    let back = "/transactions/new";
     let account = db::account(pool, f.account_id).await?.ok_or(AppError::NotFound)?;
-    let Ok(date) = NaiveDate::parse_from_str(&f.date, "%Y-%m-%d") else {
-        return Ok(redirect_err(back, "Enter a valid date."));
+    let cleared = f.cleared.is_some();
+    let mut rows = f.rows(&account);
+    let again = |rows: Vec<EntryRow>, err: String| {
+        new_page(&state, &user, Some(account.id), rows, cleared, Flash { msg: None, err: Some(err) })
     };
-    if date < account.opening_date {
-        return Ok(redirect_err(back, "That date is before the account's opening balance date."));
+    if rows.is_empty() {
+        return again(rows, "Enter at least one transaction.".into()).await;
     }
-    let Some(amount) = money::parse(&f.amount).map(|a| a.abs()).filter(|a| *a != 0) else {
-        return Ok(redirect_err(back, "Enter an amount."));
-    };
-    let amount = if f.direction == "in" { amount } else { -amount };
-    if f.payee.trim().is_empty() {
-        return Ok(redirect_err(back, "Enter who was paid or who paid."));
-    }
-    let id = sqlx::query(
-        "INSERT INTO transactions (account_id, date, description, payee, amount_cents, reference, purpose, source, cleared,
-           notes, gaming_event_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, ?)",
-    )
-    .bind(account.id)
-    .bind(date)
-    .bind(f.payee.trim())
-    .bind(f.payee.trim())
-    .bind(amount)
-    .bind(f.reference.trim())
-    .bind(f.purpose.trim())
-    .bind(f.cleared.is_some())
-    .bind(f.notes.trim())
-    .bind(if account.is_gaming() { opt_id(&f.gaming_event_id) } else { None })
-    .bind(db::now())
-    .execute(pool)
-    .await?
-    .last_insert_rowid();
-    if let Some(li) = opt_id(&f.line_item_id) {
-        let tx = ledger::get(pool, id).await?.ok_or(AppError::NotFound)?;
-        let fundraiser_id = if account.is_gaming() { None } else { opt_id(&f.fundraiser_id) };
-        let part = Part { fundraiser_id, ..Part::whole(li, &tx) };
-        if let Err(e) = ledger::set_allocations(pool, &tx, &account, &[part]).await {
-            return Ok(redirect_err(&format!("/transactions/{id}"), &e.to_string()));
+    let choices = Choices::load(pool).await?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in &mut rows {
+        match row.entry().and_then(|e| e.parts(&account, &choices).map(|_| e).map_err(|e| e.to_string())) {
+            Ok(e) => entries.push(e),
+            Err(e) => row.error = Some(e),
         }
     }
-    Ok(redirect_ok(&format!("/transactions/{id}"), "Transaction added. Attach the receipt below."))
+    let problems = rows.iter().filter(|r| r.error.is_some()).count();
+    if problems > 0 {
+        let err = format!("Nothing was saved. Fix the {problems} row(s) marked below, then add them again.");
+        return again(rows, err).await;
+    }
+    let ids = match ledger::add_manual(pool, &account, &entries, cleared).await {
+        Ok(ids) => ids,
+        Err(e) => return again(rows, format!("Nothing was saved. {e}")).await,
+    };
+    match ids.as_slice() {
+        [id] => Ok(redirect_ok(&format!("/transactions/{id}"), "Transaction added. Attach the receipt below.")),
+        _ => {
+            let list = if cleared {
+                format!("/transactions?account={}&fy=all", account.id)
+            } else {
+                format!("/transactions?account={}&uncleared=1", account.id)
+            };
+            Ok(redirect_ok(&list, &format!("{} transactions added. Open each one to attach its receipt.", ids.len())))
+        }
+    }
 }
 
 pub async fn delete(state: Ctx, user: UserExt, UrlPath(id): UrlPath<i64>) -> AppResult<Response> {
@@ -854,5 +1008,209 @@ pub async fn set_reimbursements(
                 tx.amount().abs()
             ),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use sqlx::SqlitePool;
+
+    use crate::ledger::{self, ManualEntry};
+    use crate::web::test_support::{example, send};
+    use crate::web::urlencode;
+
+    // In the example PAC: account 1 is general and account 2 is gaming.
+    const GENERAL: i64 = 1;
+    const GAMING: i64 = 2;
+
+    /// One row of the form for entries by hand.
+    #[derive(Clone, Copy)]
+    struct Row {
+        date: &'static str,
+        payee: &'static str,
+        purpose: &'static str,
+        reference: &'static str,
+        line: &'static str,
+        fundraiser: &'static str,
+        event: &'static str,
+        out: &'static str,
+        received: &'static str,
+    }
+
+    const ROW: Row = Row {
+        date: "2026-09-03",
+        payee: "",
+        purpose: "",
+        reference: "",
+        line: "",
+        fundraiser: "",
+        event: "",
+        out: "",
+        received: "",
+    };
+
+    fn form(account: i64, cleared: bool, rows: &[Row]) -> String {
+        let mut fields = vec![format!("account_id={account}")];
+        if cleared {
+            fields.push("cleared=on".into());
+        }
+        for r in rows {
+            for (name, value) in [
+                ("date", r.date),
+                ("payee", r.payee),
+                ("purpose", r.purpose),
+                ("reference", r.reference),
+                ("line_item_id", r.line),
+                ("fundraiser_id", r.fundraiser),
+                ("gaming_event_id", r.event),
+                ("money_out", r.out),
+                ("money_in", r.received),
+            ] {
+                fields.push(format!("{name}={}", urlencode(value)));
+            }
+        }
+        fields.join("&")
+    }
+
+    async fn manual_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE source = 'manual'").fetch_one(pool).await.unwrap()
+    }
+
+    /// (amount, reference, cleared, gaming event, line item, part amount, fundraiser) of the newest manual entries.
+    async fn newest(
+        pool: &SqlitePool,
+        n: i64,
+    ) -> Vec<(i64, String, bool, Option<i64>, Option<i64>, Option<i64>, Option<i64>)> {
+        sqlx::query_as(
+            "SELECT t.amount_cents, t.reference, t.cleared, t.gaming_event_id, a.line_item_id, a.amount_cents, a.fundraiser_id
+             FROM (SELECT * FROM transactions WHERE source = 'manual' ORDER BY id DESC LIMIT ?) t
+             LEFT JOIN allocations a ON a.transaction_id = t.id ORDER BY t.id",
+        )
+        .bind(n)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Many rows go in at once, each with its line item and fundraiser.
+    /// Blank rows are skipped, and a line item gives its fundraiser.
+    #[tokio::test]
+    async fn adds_many_rows_at_once() {
+        let (app, pool, dir) = example("manual-batch").await;
+        // Hot lunch costs (6) belong to the Hot lunch fundraiser (1).
+        sqlx::query("UPDATE line_items SET fundraiser_id = 1 WHERE id = 6").execute(&pool).await.unwrap();
+        let before = manual_count(&pool).await;
+
+        let (status, _, page) = send(&app, "GET", &format!("/transactions/new?account={GAMING}"), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains(r#"<option value="2" data-fund="gaming" selected>"#), "{page}");
+        assert!(page.contains(r#"data-fund="gaming""#));
+
+        let rows = [
+            // A gaming event on a general account is dropped: the page hides that column.
+            Row { payee: "Grade 4 bus", reference: "1042", line: "9", event: "1", out: "245.50", ..ROW },
+            Row {
+                date: "2026-09-04",
+                payee: "Purdy's orders",
+                line: "2",
+                fundraiser: "2",
+                received: "1,200.00",
+                ..ROW
+            },
+            ROW,
+            Row { payee: "Pizza Place", line: "6", out: "$310", ..ROW },
+            Row { payee: "Bake sale float", out: "50", ..ROW },
+        ];
+        let (status, location, _) = send(&app, "POST", "/transactions", &form(GENERAL, false, &rows)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(
+            location.starts_with(&format!("/transactions?account={GENERAL}&uncleared=1&msg=4%20transactions")),
+            "{location}"
+        );
+        assert_eq!(manual_count(&pool).await, before + 4);
+        assert_eq!(
+            newest(&pool, 4).await,
+            vec![
+                (-24550, "1042".into(), false, None, Some(9), Some(-24550), None),
+                (120000, "".into(), false, None, Some(2), Some(120000), Some(2)),
+                (-31000, "".into(), false, None, Some(6), Some(-31000), Some(1)),
+                (-5000, "".into(), false, None, None, None, None),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A row with a problem stops the whole form. The page comes back with
+    /// the rows as typed and the problem under the row.
+    #[tokio::test]
+    async fn a_row_with_a_problem_saves_nothing() {
+        let (app, pool, dir) = example("manual-problem").await;
+        let before = manual_count(&pool).await;
+        let good = Row { payee: "Grade 4 bus", line: "9", out: "245.50", ..ROW };
+        let cases = [
+            (Row { payee: "Two amounts", out: "5", received: "5", ..ROW }, "not both"),
+            (Row { payee: "No amount", line: "9", ..ROW }, "Enter the amount"),
+            (Row { payee: "Bad amount", out: "five", ..ROW }, "is not an amount"),
+            (Row { out: "5", ..ROW }, "Enter who was paid"),
+            (Row { date: "2025-06-30", payee: "Too early", out: "5", ..ROW }, "opening balance date"),
+            (Row { payee: "Gaming line", line: "16", out: "5", ..ROW }, "must stay apart"),
+            (Row { payee: "No line", fundraiser: "2", out: "5", ..ROW }, "Choose a line item"),
+        ];
+        for (bad, problem) in cases {
+            let (status, _, page) = send(&app, "POST", "/transactions", &form(GENERAL, false, &[good, bad])).await;
+            assert_eq!(status, StatusCode::OK, "{problem}");
+            assert!(page.contains("Nothing was saved. Fix the 1 row(s)"), "{problem}: {page}");
+            assert!(page.contains(problem), "{problem}: {page}");
+            assert!(page.contains(r#"value="Grade 4 bus""#), "{problem}");
+            assert!(page.contains(r#"<option value="9" data-fundraiser="" selected>"#), "{problem}");
+            assert_eq!(manual_count(&pool).await, before, "{problem}");
+        }
+
+        let (status, _, page) = send(&app, "POST", "/transactions", &form(GENERAL, false, &[ROW])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Enter at least one transaction."));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A gaming row keeps its licensed gaming event and drops a fundraiser.
+    /// One row opens the new transaction, for its receipt.
+    #[tokio::test]
+    async fn one_gaming_row_opens_the_transaction() {
+        let (app, pool, dir) = example("manual-gaming").await;
+        let row = Row { payee: "Raffle prize", line: "31", fundraiser: "2", event: "1", out: "100", ..ROW };
+        let (status, location, _) = send(&app, "POST", "/transactions", &form(GAMING, true, &[row])).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let id: i64 = sqlx::query_scalar("SELECT MAX(id) FROM transactions").fetch_one(&pool).await.unwrap();
+        assert!(location.starts_with(&format!("/transactions/{id}?msg=")), "{location}");
+        assert_eq!(newest(&pool, 1).await, vec![(-10000, "".into(), true, Some(1), Some(31), Some(-10000), None)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `add_manual` checks every entry before it writes any of them.
+    #[tokio::test]
+    async fn add_manual_writes_all_or_nothing() {
+        let (_app, pool, dir) = example("manual-ledger").await;
+        let account = crate::db::account(&pool, GENERAL).await.unwrap().unwrap();
+        let before = manual_count(&pool).await;
+        let good = ManualEntry {
+            date: chrono::NaiveDate::from_ymd_opt(2026, 9, 3).unwrap(),
+            payee: "Grade 4 bus".into(),
+            amount_cents: -24550,
+            line_item_id: Some(9),
+            ..Default::default()
+        };
+        let gaming_line = ManualEntry { line_item_id: Some(16), ..good.clone() };
+        let gaming_event = ManualEntry { gaming_event_id: Some(1), ..good.clone() };
+        let refund = ManualEntry { amount_cents: 24550, line_item_id: Some(9), ..good.clone() };
+        for bad in [gaming_line, gaming_event] {
+            assert!(ledger::add_manual(&pool, &account, &[good.clone(), bad], false).await.is_err());
+            assert_eq!(manual_count(&pool).await, before);
+        }
+        // Money in on an expense line item is a refund. It is allowed.
+        let ids = ledger::add_manual(&pool, &account, &[good, refund], false).await.unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(manual_count(&pool).await, before + 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

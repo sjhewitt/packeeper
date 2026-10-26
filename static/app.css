@@ -227,6 +227,37 @@ dl.facts dd { margin: 0; }
 .with-fundraisers .s-memo { grid-area: memo; }
 .with-fundraisers .s-remove { grid-area: remove; }
 
+/* Transactions entered by hand. On a wide screen, each row is one line. */
+.entry-row { display: grid; grid-template-columns: 10em minmax(0, 1.2fr) minmax(0, 1.2fr) 6em minmax(0, 1.3fr) 7em 7em 32px; gap: 6px; align-items: center; margin-bottom: 6px; }
+.entries.with-extra .entry-row { grid-template-columns: 10em minmax(0, 1.2fr) minmax(0, 1fr) 6em minmax(0, 1.2fr) minmax(0, 1fr) 7em 7em 32px; }
+.entries:not(.with-extra) .e-extra, .entries[data-fund=general] .e-event, .entries[data-fund=gaming] .e-fundraiser { display: none; }
+.entry-row input.amount { max-width: none; }
+.entry-head { margin-bottom: 2px; }
+.entry-head span { font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); font-weight: 600; }
+.entry-head > .e-out, .entry-head > .e-in { text-align: right; }
+.entry-row > .e-error { grid-column: 1 / -1; color: var(--bad); font-size: 13px; }
+.entry-row.has-error { background: var(--bad-soft); box-shadow: 0 0 0 6px var(--bad-soft); margin: 12px 0; }
+/* A narrow window: the line item and fundraiser go on a second line. */
+@media (max-width: 1100px) {
+  .entry-row, .entries.with-extra .entry-row { grid-template-columns: 10em minmax(0, 1fr) minmax(0, 1fr) 7em 7em 32px; grid-template-areas: "date payee purpose out in remove" "ref line line . . ."; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .entries.with-extra .entry-row { grid-template-areas: "date payee purpose out in remove" "ref line line extra extra extra"; }
+  .entry-row.entry-head { border-bottom: 0; padding-bottom: 0; }
+  .entry-row > .e-date { grid-area: date; }
+  .entry-row > .e-payee { grid-area: payee; }
+  .entry-row > .e-purpose { grid-area: purpose; }
+  .entry-row > .e-ref { grid-area: ref; }
+  .entry-row > .e-line { grid-area: line; }
+  .entry-row > .e-extra { grid-area: extra; }
+  .entry-row > .e-out { grid-area: out; }
+  .entry-row > .e-in { grid-area: in; }
+  .entry-row > .e-remove { grid-area: remove; }
+}
+/* A phone: each row is a card, and the placeholders name the fields. */
+@media (max-width: 640px) {
+  .entry-row.entry-head { display: none; }
+  .entry-row, .entries.with-extra .entry-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 36px; grid-template-areas: "date ref remove" "payee payee payee" "purpose purpose purpose" "line line line" "extra extra extra" "out in in"; }
+}
+
 details.help summary { cursor: pointer; color: var(--accent); font-weight: 600; }
 details.help ul { margin: 6px 0 0; padding-left: 20px; font-size: 14px; columns: 2; }
 

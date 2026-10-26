@@ -20,7 +20,7 @@
         <td>{{ a.account_number }}</td>
         <td>{{ a.opening_balance() }} on {{ a.opening_date }}</td>
         <td class="num">{{ bal }}</td>
-        <td><a href="/accounts/{{ a.id }}">Edit</a> · <a href="/transactions?account={{ a.id }}&fy=all">Transactions</a></td>
+        <td><a href="/accounts/{{ a.id }}">Edit</a> · <a href="/transactions?account={{ a.id }}&fy=all">Transactions</a>{% if layout.can_edit && a.active %} · <a href="/transactions/new?account={{ a.id }}">Add transactions</a>{% endif %}</td>
       </tr>
     {% endfor %}
     </tbody>

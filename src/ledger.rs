@@ -1,9 +1,9 @@
 //! Transaction queries and edits shared by the web pages and the reports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
-use sqlx::{AssertSqlSafe, FromRow, QueryBuilder, Sqlite, SqlitePool};
+use sqlx::{AssertSqlSafe, FromRow, QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
 use crate::models::{Account, Allocation, Attachment, LineItem, Transaction};
 use crate::money::Money;
@@ -199,72 +199,191 @@ impl Part {
     }
 }
 
-/// Replaces the allocations of a transaction. Every line item must be in the
-/// account's fund, and the parts must have the sign of the transaction.
-/// Fundraisers are for general-account transactions only. A part with no
-/// fundraiser gets its line item's fundraiser, if the line item has one.
+/// The line items, fundraisers, and licensed gaming events that a transaction
+/// can name. Every write of allocations checks its parts here.
+pub struct Choices {
+    line_items: HashMap<i64, LineItem>,
+    fundraisers: HashSet<i64>,
+    events: HashSet<i64>,
+}
+
+impl Choices {
+    pub async fn load(pool: &SqlitePool) -> anyhow::Result<Choices> {
+        Ok(Choices {
+            line_items: crate::db::line_items(pool).await?.into_iter().map(|li| (li.id, li)).collect(),
+            fundraisers: sqlx::query_scalar("SELECT id FROM fundraisers").fetch_all(pool).await?.into_iter().collect(),
+            events: sqlx::query_scalar("SELECT id FROM gaming_events").fetch_all(pool).await?.into_iter().collect(),
+        })
+    }
+
+    /// The parts of a transaction of `amount_cents` in `account`, as they are
+    /// written. Every line item must be in the account's fund, and the parts
+    /// must have the sign of the transaction. Fundraisers are for
+    /// general-account transactions only. A part with no fundraiser gets its
+    /// line item's fundraiser, if the line item has one.
+    pub fn parts(&self, account: &Account, amount_cents: i64, parts: &[Part]) -> anyhow::Result<Vec<Part>> {
+        let parts: Vec<Part> = parts
+            .iter()
+            .map(|p| {
+                let from_line = self.line_items.get(&p.line_item_id).and_then(|li| li.fundraiser_id);
+                Part { fundraiser_id: p.fundraiser_id.or(from_line), ..p.clone() }
+            })
+            .collect();
+        for part in &parts {
+            let li = self
+                .line_items
+                .get(&part.line_item_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown line item {}", part.line_item_id))?;
+            if li.fund() != account.fund() {
+                anyhow::bail!(
+                    "\"{}\" is a {} line item. {} is a {} account. Gaming funds and general funds must stay apart.",
+                    li.name,
+                    li.fund(),
+                    account.name,
+                    account.fund()
+                );
+            }
+            if part.amount_cents != 0 && (part.amount_cents < 0) != (amount_cents < 0) {
+                anyhow::bail!("each part must have the same sign as the transaction");
+            }
+            if let Some(fid) = part.fundraiser_id {
+                if account.is_gaming() {
+                    anyhow::bail!(
+                        "Fundraisers are for general-account money. Record a licensed raffle or bingo as a licensed gaming event."
+                    );
+                }
+                anyhow::ensure!(self.fundraisers.contains(&fid), "unknown fundraiser {fid}");
+            }
+        }
+        let total: i64 = parts.iter().map(|p| p.amount_cents).sum();
+        if total.abs() > amount_cents.abs() {
+            anyhow::bail!(
+                "the parts add up to {}, which is more than the transaction amount {}",
+                Money(total),
+                Money(amount_cents)
+            );
+        }
+        Ok(parts)
+    }
+}
+
+/// Writes checked parts. The transaction must have no allocations.
+async fn insert_parts(conn: &mut SqliteConnection, tx_id: i64, parts: &[Part]) -> anyhow::Result<()> {
+    for part in parts.iter().filter(|p| p.amount_cents != 0) {
+        sqlx::query(
+            "INSERT INTO allocations (transaction_id, line_item_id, amount_cents, memo, fundraiser_id) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(tx_id)
+        .bind(part.line_item_id)
+        .bind(part.amount_cents)
+        .bind(&part.memo)
+        .bind(part.fundraiser_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Replaces the allocations of a transaction, after `Choices::parts` checks them.
 pub async fn set_allocations(
     pool: &SqlitePool,
     tx: &Transaction,
     account: &Account,
     parts: &[Part],
 ) -> anyhow::Result<()> {
-    let items: HashMap<i64, LineItem> = crate::db::line_items(pool).await?.into_iter().map(|li| (li.id, li)).collect();
-    let parts: Vec<Part> = parts
-        .iter()
-        .map(|p| {
-            let from_line = items.get(&p.line_item_id).and_then(|li| li.fundraiser_id);
-            Part { fundraiser_id: p.fundraiser_id.or(from_line), ..p.clone() }
-        })
-        .collect();
-    for part in &parts {
-        let li =
-            items.get(&part.line_item_id).ok_or_else(|| anyhow::anyhow!("unknown line item {}", part.line_item_id))?;
-        if li.fund() != account.fund() {
-            anyhow::bail!(
-                "\"{}\" is a {} line item. {} is a {} account. Gaming funds and general funds must stay apart.",
-                li.name,
-                li.fund(),
-                account.name,
-                account.fund()
-            );
-        }
-        if part.amount_cents != 0 && (part.amount_cents < 0) != (tx.amount_cents < 0) {
-            anyhow::bail!("each part must have the same sign as the transaction");
-        }
-        if let Some(fid) = part.fundraiser_id {
-            if account.is_gaming() {
-                anyhow::bail!(
-                    "Fundraisers are for general-account money. Record a licensed raffle or bingo as a licensed gaming event."
-                );
-            }
-            crate::db::fundraiser(pool, fid).await?.ok_or_else(|| anyhow::anyhow!("unknown fundraiser {fid}"))?;
-        }
-    }
-    let total: i64 = parts.iter().map(|p| p.amount_cents).sum();
-    if total.abs() > tx.amount_cents.abs() {
-        anyhow::bail!(
-            "the parts add up to {}, which is more than the transaction amount {}",
-            Money(total),
-            tx.amount()
-        );
-    }
+    let parts = Choices::load(pool).await?.parts(account, tx.amount_cents, parts)?;
     let mut dbtx = pool.begin().await?;
     sqlx::query("DELETE FROM allocations WHERE transaction_id = ?").bind(tx.id).execute(&mut *dbtx).await?;
-    for part in parts.iter().filter(|p| p.amount_cents != 0) {
-        sqlx::query(
-            "INSERT INTO allocations (transaction_id, line_item_id, amount_cents, memo, fundraiser_id) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(tx.id)
-        .bind(part.line_item_id)
-        .bind(part.amount_cents)
-        .bind(&part.memo)
-        .bind(part.fundraiser_id)
-        .execute(&mut *dbtx)
-        .await?;
-    }
+    insert_parts(&mut dbtx, tx.id, &parts).await?;
     dbtx.commit().await?;
     Ok(())
+}
+
+/// A transaction entered by hand, such as a cheque before it clears.
+#[derive(Debug, Clone, Default)]
+pub struct ManualEntry {
+    pub date: NaiveDate,
+    pub payee: String,
+    pub purpose: String,
+    pub reference: String,
+    /// Negative for money out.
+    pub amount_cents: i64,
+    pub line_item_id: Option<i64>,
+    pub fundraiser_id: Option<i64>,
+    pub gaming_event_id: Option<i64>,
+}
+
+impl ManualEntry {
+    /// The parts to write for this entry in `account`, or why it cannot go there.
+    pub fn parts(&self, account: &Account, choices: &Choices) -> anyhow::Result<Vec<Part>> {
+        if self.date < account.opening_date {
+            anyhow::bail!(
+                "The date is before the account's opening balance date, {}. The opening balance already counts it.",
+                account.opening_date
+            );
+        }
+        anyhow::ensure!(self.amount_cents != 0, "Enter an amount.");
+        anyhow::ensure!(!self.payee.trim().is_empty(), "Enter who was paid or who paid.");
+        if let Some(eid) = self.gaming_event_id {
+            anyhow::ensure!(account.is_gaming(), "Only gaming-account money can belong to a licensed gaming event.");
+            anyhow::ensure!(choices.events.contains(&eid), "unknown gaming event {eid}");
+        }
+        if self.fundraiser_id.is_some() && self.line_item_id.is_none() {
+            anyhow::bail!("Choose a line item for the fundraiser.");
+        }
+        let parts: Vec<Part> = self
+            .line_item_id
+            .map(|li| Part {
+                line_item_id: li,
+                amount_cents: self.amount_cents,
+                fundraiser_id: self.fundraiser_id,
+                ..Default::default()
+            })
+            .into_iter()
+            .collect();
+        choices.parts(account, self.amount_cents, &parts)
+    }
+}
+
+/// Adds entries to `account` as manual transactions, with their line items
+/// and fundraisers. It checks every entry first, and writes all of them in
+/// one database transaction or none. Returns the new transaction ids.
+pub async fn add_manual(
+    pool: &SqlitePool,
+    account: &Account,
+    entries: &[ManualEntry],
+    cleared: bool,
+) -> anyhow::Result<Vec<i64>> {
+    let choices = Choices::load(pool).await?;
+    let checked: Vec<Vec<Part>> = entries.iter().map(|e| e.parts(account, &choices)).collect::<anyhow::Result<_>>()?;
+    let now = crate::db::now();
+    let mut dbtx = pool.begin().await?;
+    let mut ids = Vec::with_capacity(entries.len());
+    for (e, parts) in entries.iter().zip(&checked) {
+        let payee = e.payee.trim();
+        let id = sqlx::query(
+            "INSERT INTO transactions (account_id, date, description, payee, amount_cents, reference, purpose, source,
+               cleared, gaming_event_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?)",
+        )
+        .bind(account.id)
+        .bind(e.date)
+        .bind(payee)
+        .bind(payee)
+        .bind(e.amount_cents)
+        .bind(e.reference.trim())
+        .bind(e.purpose.trim())
+        .bind(cleared)
+        .bind(e.gaming_event_id)
+        .bind(&now)
+        .execute(&mut *dbtx)
+        .await?
+        .last_insert_rowid();
+        insert_parts(&mut dbtx, id, parts).await?;
+        ids.push(id);
+    }
+    dbtx.commit().await?;
+    Ok(ids)
 }
 
 /// After a line item gets fundraiser `new`: its parts with no fundraiser, and
