@@ -485,7 +485,7 @@ mod tests {
         .unwrap()
         .last_insert_rowid();
         let st = crate::import::ofx::parse(crate::demo::sample_statement(d("2026-10-12")).as_bytes()).unwrap();
-        crate::import::apply(&pool, &general, batch, &st.rows, None).await.unwrap();
+        crate::import::apply(&pool, &general, batch, &st.rows, None, &[]).await.unwrap();
         let fundraiser: Option<i64> = sqlx::query_scalar(
             "SELECT al.fundraiser_id FROM allocations al JOIN transactions t ON t.id = al.transaction_id
              WHERE t.import_batch_id = ? AND t.description LIKE '%MUNCH A LUNCH%'",

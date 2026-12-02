@@ -55,16 +55,21 @@
         <span class="status-new">{{ new }} new</span> ·
         <span class="status-match">{{ matched }} match entries made by hand</span> ·
         <span class="status-dup">{{ duplicate }} already imported</span>
+        {% if possible > 0 %} · <span class="status-possible">{{ possible }} possible duplicate(s)</span>{% endif %}
         {% if before_opening > 0 %} · <span class="status-dup">{{ before_opening }} before the opening balance date</span>{% endif %}
         · in {{ total_in }} · out {{ total_out.abs() }}
       </p>
     </div>
     <div class="actions">
-      <button type="submit" {% if rows.is_empty() %}disabled{% endif %}>Import {{ new + matched }} transaction(s)</button>
+      <button type="submit" {% if rows.is_empty() %}disabled{% endif %}>Import {{ to_import }} transaction(s)</button>
     </div>
   </div>
   {% for h in hints %}<div class="flash err small">{{ h }}</div>{% endfor %}
   {% for n in notes %}<p class="small muted">{{ n }}</p>{% endfor %}
+  {% if possible > 0 %}
+  <div class="flash warn small">A possible duplicate has the same amount as a transaction that is already in the books, up to {{ possible_days }} days apart. But the bank gave it a different ID or different text. Some banks do this between downloads, for example when a pending transaction posts.
+    The import skips these rows and remembers them. If a row is a separate transaction, tick <strong>Import anyway</strong>.</div>
+  {% endif %}
   {% if !errors.is_empty() %}
   <div class="flash err small">{{ errors.len() }} row(s) could not be read and will be skipped.
     {% for e in errors %}{% if loop.index <= 5 %}<br>Line {{ e.line }}: {{ e.message }}{% endif %}{% endfor %}
@@ -73,14 +78,19 @@
   <table>
     <thead><tr><th>Date</th><th>Description</th><th>Ref</th><th class="num">Amount</th><th class="num">Balance</th><th>Status</th></tr></thead>
     <tbody>
-    {% for (row, status) in rows %}
+    {% for r in rows %}
       <tr>
-        <td class="nowrap">{{ row.date }}</td>
-        <td class="desc">{{ row.description }}</td>
-        <td>{{ row.reference }}</td>
-        <td class="num {% if row.amount_cents < 0 %}neg{% endif %}">{{ row.amount() }}</td>
-        <td class="num">{% if let Some(b) = row.balance() %}{{ b }}{% endif %}</td>
-        <td class="status-{{ status.css() }}">{{ status.label() }}</td>
+        <td class="nowrap">{{ r.row.date }}</td>
+        <td class="desc">{{ r.row.description }}</td>
+        <td>{{ r.row.reference }}</td>
+        <td class="num {% if r.row.amount_cents < 0 %}neg{% endif %}">{{ r.row.amount() }}</td>
+        <td class="num">{% if let Some(b) = r.row.balance() %}{{ b }}{% endif %}</td>
+        <td class="status-{{ r.status.css() }}">{{ r.status.label() }}
+          {% if let Some(twin) = r.twin() %}
+          <div class="small muted">In the books: {{ twin }}</div>
+          <label class="check small"><input type="checkbox" name="import_anyway" value="{{ r.index }}" {% if r.import_anyway %}checked{% endif %}> Import anyway</label>
+          {% endif %}
+        </td>
       </tr>
     {% endfor %}
     {% if rows.is_empty() %}<tr><td colspan="6" class="muted">No rows could be read with these column choices.</td></tr>{% endif %}

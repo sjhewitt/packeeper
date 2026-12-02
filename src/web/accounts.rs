@@ -701,7 +701,7 @@ mod tests {
             reference: String::new(),
             bank_ref: "LINKED-1".into(),
         };
-        crate::import::apply(&pool, &account, batch, &[row], None).await.unwrap();
+        crate::import::apply(&pool, &account, batch, &[row], None, &[]).await.unwrap();
         let imported: Option<i64> = sqlx::query_scalar(
             "SELECT a.fundraiser_id FROM allocations a JOIN transactions t ON t.id = a.transaction_id
              WHERE t.bank_ref = 'LINKED-1'",

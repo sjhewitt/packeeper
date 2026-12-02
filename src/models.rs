@@ -316,6 +316,15 @@ pub struct ImportBatch {
     pub rows_new: i64,
     pub rows_duplicate: i64,
     pub rows_matched: i64,
+    /// Rows skipped as possible duplicates of transactions already in the books.
+    pub rows_possible: i64,
+}
+
+impl ImportBatch {
+    /// Rows the import did not add: already imported, or possible duplicates.
+    pub fn skipped(&self) -> i64 {
+        self.rows_duplicate + self.rows_possible
+    }
 }
 
 #[derive(Debug, Clone, FromRow)]

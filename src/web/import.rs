@@ -135,6 +135,9 @@ pub struct MappingForm {
     balance_col: Option<String>,
     reference_col: Option<String>,
     invert_amount: Option<String>,
+    /// Positions of the possible duplicates to import as new transactions.
+    #[serde(default)]
+    import_anyway: Vec<String>,
 }
 
 fn col(v: &Option<String>) -> Option<usize> {
@@ -157,6 +160,10 @@ impl MappingForm {
             reference_col: col(&self.reference_col),
             invert_amount: !split && self.invert_amount.is_some(),
         }
+    }
+
+    fn import_anyway(&self) -> Vec<usize> {
+        self.import_anyway.iter().filter_map(|s| s.trim().parse().ok()).collect()
     }
 }
 
@@ -264,12 +271,16 @@ struct PreviewTable {
     date_formats: Vec<(&'static str, &'static str)>,
     raw: Vec<Vec<String>>,
     columns: Vec<String>,
-    rows: Vec<(BankRow, RowStatus)>,
+    rows: Vec<PreviewRow>,
     errors: Vec<RowError>,
     new: usize,
     duplicate: usize,
     matched: usize,
+    possible: usize,
     before_opening: usize,
+    /// New rows, matches, and the possible duplicates ticked to import anyway.
+    to_import: usize,
+    possible_days: u64,
     hints: Vec<String>,
     notes: Vec<String>,
     total_in: Money,
@@ -289,13 +300,48 @@ impl PreviewTable {
     }
 }
 
+/// One row of the preview.
+struct PreviewRow {
+    /// The row's position in the file. The "Import anyway" box sends it.
+    index: usize,
+    row: BankRow,
+    status: RowStatus,
+    /// For a possible duplicate: the date and text of the transaction in the books.
+    twin: Option<String>,
+    import_anyway: bool,
+}
+
+impl PreviewRow {
+    fn twin(&self) -> Option<&str> {
+        self.twin.as_deref()
+    }
+}
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-async fn build_table(state: &Ctx, account: &Account, p: &Parsed) -> AppResult<PreviewTable> {
+async fn build_table(state: &Ctx, account: &Account, p: &Parsed, import_anyway: &[usize]) -> AppResult<PreviewTable> {
     let statuses = import::classify(&state.pool, account, &p.rows).await?;
     let count = |s: fn(&RowStatus) -> bool| statuses.iter().filter(|x| s(x)).count();
+    let mut rows = Vec::with_capacity(p.rows.len());
+    for (index, (row, status)) in p.rows.iter().zip(&statuses).enumerate() {
+        let twin = match status {
+            RowStatus::PossibleDuplicate(id) => {
+                let (date, description): (chrono::NaiveDate, String) =
+                    sqlx::query_as("SELECT date, description FROM transactions WHERE id = ?")
+                        .bind(id)
+                        .fetch_one(&state.pool)
+                        .await?;
+                Some(format!("{date} · {description}"))
+            }
+            _ => None,
+        };
+        let import_anyway = twin.is_some() && import_anyway.contains(&index);
+        rows.push(PreviewRow { index, row: row.clone(), status: *status, twin, import_anyway });
+    }
+    let new = count(|s| *s == RowStatus::New);
+    let matched = count(|s| matches!(s, RowStatus::MatchesManual(_)));
     let mut hints = Vec::new();
     if let Some(h) = balance_hint(&p.rows) {
         hints.push(h);
@@ -325,13 +371,16 @@ async fn build_table(state: &Ctx, account: &Account, p: &Parsed) -> AppResult<Pr
         date_formats: DATE_FORMATS.to_vec(),
         raw,
         columns,
-        new: count(|s| *s == RowStatus::New),
+        new,
         duplicate: count(|s| *s == RowStatus::Duplicate),
-        matched: count(|s| matches!(s, RowStatus::MatchesManual(_))),
+        matched,
+        possible: count(|s| matches!(s, RowStatus::PossibleDuplicate(_))),
         before_opening: count(|s| *s == RowStatus::BeforeOpening),
+        to_import: new + matched + rows.iter().filter(|r| r.import_anyway).count(),
+        possible_days: import::POSSIBLE_DUPLICATE_DAYS,
         total_in: Money(p.rows.iter().filter(|r| r.amount_cents > 0).map(|r| r.amount_cents).sum()),
         total_out: Money(p.rows.iter().filter(|r| r.amount_cents < 0).map(|r| r.amount_cents).sum()),
-        rows: p.rows.iter().cloned().zip(statuses).collect(),
+        rows,
         errors: p.errors.clone(),
         hints,
         notes,
@@ -371,7 +420,7 @@ pub async fn preview(
         });
     }
     let p = parse_batch(&state, &batch, &account, None).await?;
-    let t = build_table(&state, &account, &p).await?;
+    let t = build_table(&state, &account, &p, &[]).await?;
     render(PreviewPage {
         layout: Layout::new(&state, &user, "import", "Check the import", &flash).await?,
         accounts: db::accounts(&state.pool).await?.into_iter().filter(|a| a.active).collect(),
@@ -393,7 +442,7 @@ pub async fn preview_table(
     let account_id = form.account_id.unwrap_or(batch.account_id);
     let account = db::account(&state.pool, account_id).await?.ok_or(AppError::NotFound)?;
     let p = parse_batch(&state, &batch, &account, (batch.format == "csv").then_some(&form)).await?;
-    render(build_table(&state, &account, &p).await?)
+    render(build_table(&state, &account, &p, &form.import_anyway()).await?)
 }
 
 pub async fn commit(
@@ -425,7 +474,15 @@ pub async fn commit(
             .execute(&state.pool)
             .await?;
     }
-    let r = import::apply(&state.pool, &account, id, &p.rows, p.ofx_balance.map(|(d, b)| (d, b.cents()))).await?;
+    let r = import::apply(
+        &state.pool,
+        &account,
+        id,
+        &p.rows,
+        p.ofx_balance.map(|(d, b)| (d, b.cents())),
+        &form.import_anyway(),
+    )
+    .await?;
     let mut msg = format!("Imported {} new transaction(s)", r.new);
     if r.auto_assigned > 0 {
         msg.push_str(&format!(", {} assigned by rules", r.auto_assigned));
@@ -435,6 +492,9 @@ pub async fn commit(
     }
     if r.duplicate > 0 {
         msg.push_str(&format!(". {} were already imported", r.duplicate));
+    }
+    if r.possible > 0 {
+        msg.push_str(&format!(". {} possible duplicate(s) were skipped", r.possible));
     }
     if r.before_opening > 0 {
         msg.push_str(&format!(". {} were before the opening balance date and were skipped", r.before_opening));
@@ -475,4 +535,87 @@ pub async fn undo(state: Ctx, user: UserExt, UrlPath(id): UrlPath<i64>) -> AppRe
         let _ = tokio::fs::remove_file(state.data_dir.join("receipts").join(f)).await;
     }
     Ok(redirect_ok("/import", &format!("Import undone. {removed} transaction(s) removed.")))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use sqlx::SqlitePool;
+
+    use crate::web::test_support::{example, send};
+
+    fn statement(rows: &[(&str, &str, &str, &str)]) -> String {
+        let mut trn = String::new();
+        for (date, amount, fitid, name) in rows {
+            trn.push_str(&format!(
+                "<STMTTRN><TRNTYPE>OTHER<DTPOSTED>{date}<TRNAMT>{amount}<FITID>{fitid}<NAME>{name}</STMTTRN>\n"
+            ));
+        }
+        format!("OFXHEADER:100\nDATA:OFXSGML\n\n<OFX><BANKTRANLIST>\n{trn}</BANKTRANLIST></OFX>\n")
+    }
+
+    /// Saves a bank file as an upload would, and returns the batch.
+    async fn upload(pool: &SqlitePool, dir: &std::path::Path, account: i64, name: &str, text: &str) -> i64 {
+        std::fs::create_dir_all(dir.join("imports")).unwrap();
+        std::fs::write(dir.join("imports").join(name), text).unwrap();
+        sqlx::query(
+            "INSERT INTO import_batches (account_id, filename, stored_name, format, created_at)
+             VALUES (?, ?, ?, 'ofx', '2026-10-20')",
+        )
+        .bind(account)
+        .bind(name)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+    }
+
+    async fn count(pool: &SqlitePool, sql: &str) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string())).fetch_one(pool).await.unwrap()
+    }
+
+    /// A second download gives two known transactions new IDs. The preview
+    /// marks them, "Import anyway" adds one, and undo forgets the skipped key.
+    #[tokio::test]
+    async fn possible_duplicates_in_the_preview() {
+        let (app, pool, dir) = example("possible-duplicates").await;
+        let account = count(&pool, "SELECT id FROM accounts WHERE kind = 'general' ORDER BY id LIMIT 1").await;
+        let first = statement(&[
+            ("20261005", "-123.47", "OLD-1", "ODD SUPPLIES"),
+            ("20261006", "61.13", "OLD-2", "ODD DEPOSIT"),
+        ]);
+        let b1 = upload(&pool, &dir, account, "first.ofx", &first).await;
+        let (status, _, _) = send(&app, "POST", &format!("/import/{b1}/commit"), "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        let second = statement(&[
+            ("20261007", "-123.47", "NEW-1", "ODD SUPPLIES"),
+            ("20261006", "61.13", "NEW-2", "ODD DEPOSIT"),
+        ]);
+        let b2 = upload(&pool, &dir, account, "second.ofx", &second).await;
+        let (status, _, page) = send(&app, "GET", &format!("/import/{b2}"), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("2 possible duplicate(s)"), "{page}");
+        assert!(page.contains("In the books: 2026-10-05 · ODD SUPPLIES"));
+        assert!(page.contains("Import 0 transaction(s)"));
+
+        let form = format!("account_id={account}&import_anyway=1");
+        let (_, _, table) = send(&app, "POST", &format!("/import/{b2}/table"), &form).await;
+        assert!(table.contains("Import 1 transaction(s)"), "{table}");
+        assert!(table.contains("value=\"1\" checked"));
+
+        let (_, location, _) = send(&app, "POST", &format!("/import/{b2}/commit"), &form).await;
+        assert!(location.contains("1%20possible%20duplicate%28s%29%20were%20skipped"), "{location}");
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM transactions WHERE amount_cents = -12347").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM transactions WHERE amount_cents = 6113").await, 2);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM bank_ref_aliases WHERE bank_ref = 'ofx:NEW-1'").await, 1);
+        let (_, _, done) = send(&app, "GET", &format!("/import/{b2}"), "").await;
+        assert!(done.contains("Skipped as possible duplicates"));
+
+        send(&app, "POST", &format!("/import/{b2}/undo"), "").await;
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM bank_ref_aliases").await, 0);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM transactions WHERE amount_cents = 6113").await, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

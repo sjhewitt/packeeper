@@ -187,6 +187,7 @@ button:hover, .button:hover { filter: brightness(1.08); }
 .flash { padding: 10px 14px; border-radius: var(--radius); margin-bottom: 16px; }
 .flash.ok { background: var(--good-soft); color: var(--good); }
 .flash.err { background: var(--bad-soft); color: var(--bad); }
+.flash.warn { background: var(--warn-soft); color: var(--warn); }
 
 .check-list { list-style: none; margin: 0; padding: 0; }
 .check-list li { padding: 8px 12px; border-left: 3px solid var(--muted); background: #f7f8fa; margin-bottom: 6px; border-radius: 0 5px 5px 0; font-size: 14px; }
@@ -196,6 +197,7 @@ button:hover, .button:hover { filter: brightness(1.08); }
 .status-new { color: var(--good); font-weight: 600; }
 .status-dup { color: var(--muted); }
 .status-match { color: var(--accent); font-weight: 600; }
+.status-possible { color: var(--warn); font-weight: 600; }
 
 .receipts { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
 .receipt { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px; font-size: 13px; background: #fff; }

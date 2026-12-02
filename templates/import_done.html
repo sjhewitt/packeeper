@@ -12,6 +12,7 @@
   <div class="card general"><div class="label">New</div><div class="value">{{ batch.rows_new }}</div></div>
   <div class="card"><div class="label">Matched to entries made by hand</div><div class="value">{{ batch.rows_matched }}</div></div>
   <div class="card"><div class="label">Already imported</div><div class="value">{{ batch.rows_duplicate }}</div></div>
+  {% if batch.rows_possible > 0 %}<div class="card"><div class="label">Skipped as possible duplicates</div><div class="value">{{ batch.rows_possible }}</div></div>{% endif %}
 </div>
 <div class="panel">
   <p>Next: give each new transaction a line item and attach receipts.</p>

@@ -35,7 +35,7 @@ use crate::crypt::Files;
 
 /// The tables of a PAC's records, children first, for the foreign keys. A
 /// new table goes here; a test checks that none is missing.
-pub const TABLES: [&str; 23] = [
+pub const TABLES: [&str; 24] = [
     "lunch_order_lines",
     "lunch_orders",
     "lunch_children",
@@ -50,6 +50,7 @@ pub const TABLES: [&str; 23] = [
     "budget_amounts",
     "fundraiser_goals",
     "meetings",
+    "bank_ref_aliases",
     "transactions",
     "import_batches",
     "gaming_events",
